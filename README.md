@@ -3,8 +3,6 @@
 Windows **GUI** app (egui) that keeps Skyrim save **pairs** under a size budget.
 Double-click the exe to open the window.
 
-**Formerly ESS/SKSE Cleaner.**
-
 ## What it does
 
 1. Points at a **catalog** (folder) you configure — typically your Skyrim `Saves` directory.
