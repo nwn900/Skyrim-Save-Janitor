@@ -1,1 +1,7 @@
 /target
+.omo/
+.opencode/
+*.exe
+crash_err.txt
+crash_out.txt
+

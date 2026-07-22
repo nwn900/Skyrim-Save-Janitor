@@ -1,8 +1,7 @@
-//! ESS/SKSE save-pair cleaner — GUI by default, CLI for scheduled/headless runs.
+//! Skyrim Save Folder Janitor — GUI by default, CLI for scheduled/headless runs.
 //!
 //! Scans only the *root* of a user-configured catalog, keeps complete
-//! `.ess`+`.skse` pairs under a megabyte budget (newest first), and can
-//! self-update from GitHub Releases similarly to LibreWolf WinUpdater.
+//! `.ess`+`.skse` pairs under a megabyte budget (newest first).
 
 // Hide the console window for the GUI build on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -11,7 +10,6 @@ mod cleaner;
 mod config;
 mod gui;
 mod schedule;
-mod updater;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -22,9 +20,9 @@ use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "ess-skse-cleaner",
+    name = "Skyrim-Save-Janitor",
     version,
-    about = "GUI cleaner for root-level Skyrim .ess/.skse save pairs"
+    about = "Skyrim Save Folder Janitor — GUI cleaner for .ess/.skse save pairs"
 )]
 struct Cli {
     /// Path to config file (default: beside exe, else %AppData%\\ess-skse-cleaner)
@@ -34,10 +32,6 @@ struct Cli {
     /// Run cleaner without deleting anything
     #[arg(long, global = true)]
     dry_run: bool,
-
-    /// Skip the self-update check for this run
-    #[arg(long, global = true)]
-    no_update: bool,
 
     /// Force open the GUI even if other flags are present
     #[arg(long)]
@@ -66,10 +60,7 @@ enum Commands {
     RemoveTask,
     /// Print whether the scheduled task exists
     TaskStatus,
-    /// Check GitHub for a newer release (no install)
-    CheckUpdate,
-    /// Check and install a newer release if available
-    SelfUpdate,
+
     /// Write a default config
     Init {
         /// Catalog (saves folder) to store in config
@@ -108,7 +99,6 @@ fn real_main() -> Result<()> {
         None => Config::resolve_config_path()?,
     };
     let dry_run = cli.dry_run;
-    let no_update = cli.no_update;
 
     // Default: open GUI when no subcommand is given.
     if cli.gui || cli.command.is_none() {
@@ -136,9 +126,12 @@ fn real_main() -> Result<()> {
             Ok(())
         }
         Commands::CreateTask => {
-            schedule::create_daily_task()?;
+            let cfg = Config::load_or_create(&config_path)?;
+            let hour = cfg.settings.schedule_hour;
+            schedule::create_daily_task(hour)?;
+            let h = schedule::format_hour(hour);
             println!(
-                "Created daily task '{}' (03:30, --scheduled).",
+                "Created daily task '{}' ({h}, --scheduled).",
                 schedule::task_name_for_user()
             );
             Ok(())
@@ -157,105 +150,19 @@ fn real_main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::CheckUpdate => {
-            let cfg = Config::load_or_create(&config_path)?;
-            let check = updater::check_for_update(&cfg.settings.update_repo)?;
-            print_update_check(&check);
-            Ok(())
-        }
-        Commands::SelfUpdate => {
-            let mut cfg = Config::load_or_create(&config_path)?;
-            run_self_update(&mut cfg, &config_path)?;
-            Ok(())
-        }
         Commands::Scheduled => {
             let mut cfg = Config::load_or_create(&config_path)?;
-            maybe_self_update(no_update, &mut cfg, &config_path)?;
             run_clean(&mut cfg, &config_path, None, None, dry_run, true)
         }
         Commands::Run { catalog, max_mb } => {
             let mut cfg = Config::load_or_create(&config_path)?;
-            maybe_self_update(no_update, &mut cfg, &config_path)?;
-            run_clean(
-                &mut cfg,
-                &config_path,
-                catalog,
-                max_mb,
-                dry_run,
-                false,
-            )
+            run_clean(&mut cfg, &config_path, catalog, max_mb, dry_run, false)
         }
     }
 }
 
 fn launch_gui(config_path: PathBuf) -> Result<()> {
     gui::run_gui(config_path).map_err(|e| anyhow::anyhow!("GUI error: {e}"))
-}
-
-fn maybe_self_update(no_update: bool, cfg: &mut Config, config_path: &PathBuf) -> Result<()> {
-    if no_update || !cfg.settings.update_self {
-        return Ok(());
-    }
-    match run_self_update(cfg, config_path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            eprintln!("update warning: {e:#}");
-            cfg.log.last_update_check = Some(now_stamp());
-            cfg.log.last_update_result = Some(format!("error: {e}"));
-            let _ = cfg.save(config_path);
-            Ok(())
-        }
-    }
-}
-
-fn run_self_update(cfg: &mut Config, config_path: &PathBuf) -> Result<()> {
-    cfg.log.last_update_check = Some(now_stamp());
-    let check = updater::check_for_update(&cfg.settings.update_repo)?;
-    if !check.update_available {
-        cfg.log.last_update_result = Some(format!(
-            "no update (current {}, latest {})",
-            check.current, check.latest
-        ));
-        cfg.save(config_path)?;
-        println!(
-            "No new version (current {}, latest {}).",
-            check.current, check.latest
-        );
-        return Ok(());
-    }
-
-    println!(
-        "New version available: {} -> {}. Downloading...",
-        check.current, check.latest
-    );
-    let work = cfg.settings.work_dir.as_deref();
-    let applied = updater::self_update(&cfg.settings.update_repo, work)?;
-    cfg.log.last_update_result = Some(format!(
-        "updated {} -> {}",
-        applied.current, applied.latest
-    ));
-    cfg.save(config_path)?;
-    println!(
-        "Updated to {}. Restart the program to run the new build.",
-        applied.latest
-    );
-    Ok(())
-}
-
-fn print_update_check(check: &updater::UpdateCheck) {
-    println!("current = {}", check.current);
-    println!("latest  = {}", check.latest);
-    println!(
-        "update  = {}",
-        if check.update_available {
-            "available"
-        } else {
-            "not needed"
-        }
-    );
-    if let Some(a) = &check.asset_name {
-        println!("asset   = {a}");
-    }
 }
 
 fn run_clean(
@@ -277,7 +184,7 @@ fn run_clean(
         .with_context(|| format!("invalid config (edit {})", config_path.display()))?;
 
     if cfg.settings.catalog.as_os_str().is_empty() {
-        bail!("catalog path is empty; set it in the GUI or run: ess-skse-cleaner init --catalog <path>");
+        bail!("catalog path is empty; set it in the GUI or run: Skyrim-Save-Janitor init --catalog <path>");
     }
 
     let max_bytes = cfg.max_bytes();
@@ -339,7 +246,7 @@ fn show_windows_error(msg: &str) -> Result<(), ()> {
     }
 
     let text = wide(msg);
-    let caption = wide("ESS/SKSE Cleaner");
+    let caption = wide("Skyrim Save Folder Janitor");
     unsafe {
         MessageBoxW(ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10);
     }

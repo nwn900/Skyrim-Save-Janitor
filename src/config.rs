@@ -6,11 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_MAX_MB: u64 = 512;
-const DEFAULT_UPDATE_SELF: bool = true;
-
-/// GitHub repo used for self-updates: `owner/name`.
-/// Override via config or `ESS_SKSE_CLEANER_REPO` env var for private forks.
-pub const DEFAULT_UPDATE_REPO: &str = "example/ess-skse-cleaner";
+const DEFAULT_SCHEDULE_HOUR: f32 = 3.5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,12 +22,8 @@ pub struct Settings {
     pub catalog: PathBuf,
     /// Maximum total size (MB) of newest complete pairs to keep.
     pub max_mb: u64,
-    /// Check GitHub for a newer build of this tool and replace the binary.
-    pub update_self: bool,
-    /// `owner/repo` for GitHub Releases self-update.
-    pub update_repo: String,
-    /// Optional work directory for downloads (default: system temp).
-    pub work_dir: Option<PathBuf>,
+    /// Preferred hour of day (0.0–24.0) for the daily scheduled task.
+    pub schedule_hour: f32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,8 +35,6 @@ pub struct LogSection {
     pub last_kept_pairs: Option<u64>,
     pub last_bytes_before: Option<u64>,
     pub last_bytes_after: Option<u64>,
-    pub last_update_check: Option<String>,
-    pub last_update_result: Option<String>,
 }
 
 impl Default for Settings {
@@ -52,9 +42,7 @@ impl Default for Settings {
         Self {
             catalog: PathBuf::new(),
             max_mb: DEFAULT_MAX_MB,
-            update_self: DEFAULT_UPDATE_SELF,
-            update_repo: DEFAULT_UPDATE_REPO.to_string(),
-            work_dir: None,
+            schedule_hour: DEFAULT_SCHEDULE_HOUR,
         }
     }
 }
@@ -107,21 +95,11 @@ impl Config {
         if path.exists() {
             let text = fs::read_to_string(path)
                 .with_context(|| format!("read config {}", path.display()))?;
-            let mut cfg: Config = toml::from_str(&text)
+            let cfg: Config = toml::from_str(&text)
                 .with_context(|| format!("parse config {}", path.display()))?;
-            if let Ok(repo) = std::env::var("ESS_SKSE_CLEANER_REPO") {
-                if !repo.trim().is_empty() {
-                    cfg.settings.update_repo = repo;
-                }
-            }
             return Ok(cfg);
         }
-        let mut cfg = Config::default();
-        if let Ok(repo) = std::env::var("ESS_SKSE_CLEANER_REPO") {
-            if !repo.trim().is_empty() {
-                cfg.settings.update_repo = repo;
-            }
-        }
+        let cfg = Config::default();
         cfg.save(path)?;
         Ok(cfg)
     }

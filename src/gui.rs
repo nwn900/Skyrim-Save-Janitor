@@ -1,14 +1,14 @@
-//! Desktop GUI (LibreWolf WinUpdater-style dark panel).
+//! Desktop GUI (dark panel).
 
 use crate::cleaner::{clean_catalog, format_report, now_stamp, CleanReport};
 use crate::config::Config;
 use crate::schedule;
-use crate::updater;
 use eframe::egui::{
     self, Color32, CornerRadius, Frame, RichText, Stroke, Theme, ThemePreference, Vec2,
 };
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{mpsc, Arc};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread;
 
 const ACCENT: Color32 = Color32::from_rgb(0x00, 0xAC, 0xFF);
@@ -22,8 +22,6 @@ const ERR: Color32 = Color32::from_rgb(0xF0, 0x6C, 0x6C);
 
 enum WorkerJob {
     Clean { dry_run: bool },
-    CheckUpdate,
-    SelfUpdate,
     ToggleTask { enable: bool },
 }
 
@@ -31,7 +29,6 @@ enum WorkerEvent {
     Status(String),
     Progress(f32),
     CleanDone(Result<CleanReport, String>),
-    UpdateDone(Result<String, String>),
     TaskDone(Result<bool, String>),
 }
 
@@ -39,8 +36,7 @@ pub struct CleanerApp {
     config_path: PathBuf,
     catalog: String,
     max_mb: u64,
-    update_self: bool,
-    update_repo: String,
+    schedule_hour: f32,
     schedule_enabled: bool,
     schedule_pending: Option<bool>,
     busy: bool,
@@ -51,6 +47,7 @@ pub struct CleanerApp {
     themed: bool,
     rx: Receiver<WorkerEvent>,
     job_tx: Option<Sender<WorkerJob>>,
+    icon_tex: Option<egui::TextureHandle>,
 }
 
 impl CleanerApp {
@@ -74,8 +71,7 @@ impl CleanerApp {
             config_path,
             catalog,
             max_mb: cfg.settings.max_mb.max(1),
-            update_self: cfg.settings.update_self,
-            update_repo: cfg.settings.update_repo,
+            schedule_hour: cfg.settings.schedule_hour,
             schedule_enabled,
             schedule_pending: None,
             busy: false,
@@ -90,6 +86,7 @@ impl CleanerApp {
             themed: false,
             rx,
             job_tx: Some(job_tx),
+            icon_tex: None,
         }
     }
 
@@ -97,10 +94,8 @@ impl CleanerApp {
         let mut cfg = Config::load_or_create(&self.config_path).map_err(|e| e.to_string())?;
         cfg.settings.catalog = PathBuf::from(self.catalog.trim());
         cfg.settings.max_mb = self.max_mb.max(1);
-        cfg.settings.update_self = self.update_self;
-        cfg.settings.update_repo = self.update_repo.trim().to_string();
+        cfg.settings.schedule_hour = self.schedule_hour;
         cfg.save(&self.config_path).map_err(|e| e.to_string())?;
-        self.status = format!("Settings saved → {}", self.config_path.display());
         Ok(())
     }
 
@@ -154,21 +149,6 @@ impl CleanerApp {
                         Err(e) => {
                             self.status = format!("Clean failed: {e}");
                             self.detail_log = format!("Error: {e}");
-                        }
-                    }
-                    ctx.request_repaint();
-                }
-                Ok(WorkerEvent::UpdateDone(res)) => {
-                    self.busy = false;
-                    self.progress = 1.0;
-                    match res {
-                        Ok(msg) => {
-                            self.status = msg.clone();
-                            self.detail_log = msg;
-                        }
-                        Err(e) => {
-                            self.status = format!("Update: {e}");
-                            self.detail_log = format!("Update error: {e}");
                         }
                     }
                     ctx.request_repaint();
@@ -238,226 +218,254 @@ impl eframe::App for CleanerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.poll_worker(ctx);
+        if self.icon_tex.is_none() {
+            if let Ok(img) = image::load_from_memory(include_bytes!("../skyrim_save_folder_janitor.ico")) {
+                let rgba = img.to_rgba8();
+                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                    [w, h],
+                    rgba.as_raw(),
+                );
+                self.icon_tex = Some(ctx.load_texture(
+                    "app_icon",
+                    color_img,
+                    egui::TextureOptions::NEAREST,
+                ));
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(18.0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("ESS / SKSE Cleaner")
-                                .color(ACCENT)
-                                .size(22.0)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  ·  keep newest save pairs under a size budget",
-                                self.version_label
-                            ))
-                            .color(MUTED)
-                            .size(12.0),
-                        );
-                    });
-                });
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                ui.label(RichText::new("Catalog (Saves folder root)").color(MUTED).size(12.0));
-                ui.horizontal(|ui| {
-                    let edit = egui::TextEdit::singleline(&mut self.catalog)
-                        .desired_width(ui.available_width() - 100.0)
-                        .hint_text(r"C:\Users\...\Documents\My Games\Skyrim Special Edition\Saves");
-                    ui.add(edit);
-                    if ui
-                        .add_enabled(!self.busy, egui::Button::new("Browse…"))
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Select Skyrim Saves catalog")
-                            .pick_folder()
-                        {
-                            self.catalog = path.display().to_string();
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Keep at most").color(TEXT));
-                    ui.add(
-                        egui::DragValue::new(&mut self.max_mb)
-                            .range(1..=1024 * 1024)
-                            .suffix(" MB")
-                            .speed(1.0),
-                    );
-                    ui.label(RichText::new("of the newest complete pairs").color(MUTED));
-                });
-
-                ui.add_space(4.0);
-                ui.checkbox(
-                    &mut self.update_self,
-                    RichText::new("Check for app updates on run (GitHub self-update)")
-                        .color(TEXT),
-                );
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Update repo").color(MUTED).size(12.0));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.update_repo)
-                            .desired_width(220.0)
-                            .hint_text("owner/repo"),
-                    );
-                });
-
-                ui.add_space(4.0);
-                let mut schedule = self.schedule_pending.unwrap_or(self.schedule_enabled);
-                let schedule_label = format!(
-                    "Schedule a daily task while user {} is logged on (03:30)",
-                    std::env::var("USERNAME").unwrap_or_else(|_| "User".into())
-                );
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Checkbox::new(
-                            &mut schedule,
-                            RichText::new(schedule_label).color(TEXT),
-                        ),
-                    )
-                    .changed()
-                {
-                    self.schedule_pending = Some(schedule);
-                    self.enqueue(WorkerJob::ToggleTask { enable: schedule });
-                }
-
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    let clean = ui.add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            RichText::new("  Clean now  ").strong().color(Color32::BLACK),
-                        )
-                        .fill(ACCENT)
-                        .min_size(Vec2::new(120.0, 34.0)),
-                    );
-                    if clean.clicked() {
-                        self.enqueue(WorkerJob::Clean { dry_run: false });
-                    }
-
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new("Dry run").min_size(Vec2::new(90.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        self.enqueue(WorkerJob::Clean { dry_run: true });
-                    }
-
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new("Check update").min_size(Vec2::new(110.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        self.enqueue(WorkerJob::CheckUpdate);
-                    }
-
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new("Self-update").min_size(Vec2::new(100.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        self.enqueue(WorkerJob::SelfUpdate);
-                    }
-
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new("Save").min_size(Vec2::new(70.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        if let Err(e) = self.save_settings() {
-                            self.status = format!("Save failed: {e}");
-                        }
-                    }
-                });
-
-                ui.add_space(12.0);
-
-                let progress_bar = egui::ProgressBar::new(if self.busy {
-                    self.progress.max(0.05)
-                } else {
-                    self.progress
-                })
-                .show_percentage()
-                .desired_width(ui.available_width())
-                .fill(ACCENT);
-                ui.add(progress_bar);
-
-                ui.add_space(6.0);
-                let status_color = if self.status.to_ascii_lowercase().contains("fail")
-                    || self.status.to_ascii_lowercase().contains("error")
-                {
-                    ERR
-                } else if self.busy {
-                    WARN
-                } else if self.status.to_ascii_lowercase().contains("done")
-                    || self.status.to_ascii_lowercase().contains("nothing")
-                    || self.status.to_ascii_lowercase().contains("saved")
-                {
-                    OK
-                } else {
-                    TEXT
-                };
-                ui.label(RichText::new(&self.status).color(status_color).size(13.0));
-
-                ui.add_space(8.0);
-                ui.label(RichText::new("Details").color(MUTED).size(12.0));
-                Frame::new()
-                    .fill(PANEL)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(10.0)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x3A, 0x39, 0x48)))
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(160.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(tex) = &self.icon_tex {
                                 ui.add(
-                                    egui::TextEdit::multiline(&mut self.detail_log)
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(8)
-                                        .interactive(false)
-                                        .text_color(MUTED)
-                                        .frame(Frame::NONE),
+                                    egui::Image::new((tex.id(), Vec2::new(64.0, 64.0))),
+                                );
+                                ui.add_space(8.0);
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Skyrim Save Folder Janitor")
+                                        .color(ACCENT)
+                                        .size(22.0)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  ·  keep Skyrim save folder lean and mean",
+                                        self.version_label
+                                    ))
+                                    .color(MUTED)
+                                    .size(12.0),
                                 );
                             });
-                    });
+                        });
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
 
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(
-                        "Only root-level .ess + matching .skse pairs are processed. Subfolders are ignored.",
-                    )
-                    .color(MUTED)
-                    .size(11.0)
-                    .italics(),
-                );
-                ui.label(
-                    RichText::new(format!("Config: {}", self.config_path.display()))
-                        .color(MUTED)
-                        .size(11.0),
-                );
+                        ui.label(RichText::new("Catalog (Saves folder root)").color(MUTED).size(12.0));
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.catalog)
+                                    .desired_width(ui.available_width() - 100.0)
+                                    .hint_text(r"C:\Users\...\Documents\My Games\Skyrim Special Edition\Saves"),
+                            );
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new("Browse…"))
+                                .clicked()
+                            {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Select Skyrim Saves catalog")
+                                    .pick_folder()
+                                {
+                                    self.catalog = path.display().to_string();
+                                }
+                            }
+                            if resp.changed() || (resp.lost_focus() && !self.catalog.is_empty()) {
+                                let _ = self.save_settings();
+                                self.status = "Settings saved.".into();
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            let min_h = ui.spacing().interact_size.y
+                                + 2.0 * ui.spacing().button_padding.y;
+                            ui.set_min_height(min_h);
+                            ui.label(RichText::new("Keep at most").color(TEXT));
+                            let resp = ui.add(
+                                egui::DragValue::new(&mut self.max_mb)
+                                    .range(1..=1024 * 1024)
+                                    .suffix(" MB")
+                                    .speed(1.0),
+                            );
+                            if resp.changed() || resp.lost_focus() {
+                                let _ = self.save_settings();
+                            }
+                            ui.label(RichText::new("of the newest complete pairs").color(TEXT));
+                        });
+
+                        ui.add_space(8.0);
+
+                        ui.label(RichText::new("Schedule").color(MUTED).size(12.0));
+                        let mut schedule = self.schedule_pending.unwrap_or(self.schedule_enabled);
+                        let schedule_label = format!(
+                            "Daily task while {} is logged on",
+                            std::env::var("USERNAME").unwrap_or_else(|_| "User".into())
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Checkbox::new(
+                                    &mut schedule,
+                                    RichText::new(schedule_label).color(TEXT),
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.schedule_pending = Some(schedule);
+                            self.enqueue(WorkerJob::ToggleTask {
+                                enable: schedule,
+                            });
+                        }
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Run at").color(MUTED).size(12.0));
+                            let resp = ui.add(
+                                egui::Slider::new(&mut self.schedule_hour, 0.0..=23.75)
+                                    .step_by(0.25)
+                                    .text("")
+                                    .custom_formatter(|v, _| {
+                                        let h = v.floor() as u32;
+                                        let m = ((v - v.floor()) * 60.0).round() as u32;
+                                        let h = h.min(23);
+                                        let m = m.min(59);
+                                        format!("{h:02}:{m:02}")
+                                    })
+                                    .custom_parser(|s| {
+                                        let parts: Vec<&str> = s.split(':').collect();
+                                        if parts.len() == 2 {
+                                            let h = parts[0].parse::<f64>().ok()?;
+                                            let m = parts[1].parse::<f64>().ok()?;
+                                            Some(h + m / 60.0)
+                                        } else {
+                                            None
+                                        }
+                                    }),
+                            );
+                            if resp.changed() || resp.lost_focus() {
+                                let _ = self.save_settings();
+                            }
+                            if resp.lost_focus() && self.schedule_pending.unwrap_or(self.schedule_enabled) {
+                                if !self.busy {
+                                    self.enqueue(WorkerJob::ToggleTask { enable: true });
+                                } else {
+                                    self.status = "Hour saved. Toggle schedule off/on to apply.".into();
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
+                        ui.horizontal(|ui| {
+                            let clean = ui.add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    RichText::new("  Clean now  ").strong().color(Color32::BLACK),
+                                )
+                                .fill(ACCENT)
+                                .min_size(Vec2::new(120.0, 34.0)),
+                            );
+                            if clean.clicked() {
+                                self.enqueue(WorkerJob::Clean { dry_run: false });
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new("Dry run").min_size(Vec2::new(90.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                self.enqueue(WorkerJob::Clean { dry_run: true });
+                            }
+                        });
+
+                        ui.add_space(12.0);
+
+                        let progress_bar = egui::ProgressBar::new(if self.busy {
+                            self.progress.max(0.05)
+                        } else {
+                            self.progress
+                        })
+                        .show_percentage()
+                        .desired_width(ui.available_width())
+                        .fill(ACCENT);
+                        ui.add(progress_bar);
+
+                        ui.add_space(6.0);
+                        let status_color = if self.status.to_ascii_lowercase().contains("fail")
+                            || self.status.to_ascii_lowercase().contains("error")
+                        {
+                            ERR
+                        } else if self.busy {
+                            WARN
+                        } else if self.status.to_ascii_lowercase().contains("done")
+                            || self.status.to_ascii_lowercase().contains("nothing")
+                            || self.status.to_ascii_lowercase().contains("saved")
+                        {
+                            OK
+                        } else {
+                            TEXT
+                        };
+                        ui.label(RichText::new(&self.status).color(status_color).size(13.0));
+
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Details").color(MUTED).size(12.0));
+                        Frame::new()
+                            .fill(PANEL)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(10.0)
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(0x3A, 0x39, 0x48)))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(160.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.detail_log)
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(8)
+                                                .interactive(false)
+                                                .text_color(MUTED)
+                                                .frame(Frame::NONE),
+                                        );
+                                    });
+                            });
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Only root-level .ess + matching .skse pairs are processed. Subfolders are ignored.",
+                            )
+                            .color(MUTED)
+                            .size(11.0)
+                            .italics(),
+                        );
+                        ui.label(
+                            RichText::new(format!("Config: {}", self.config_path.display()))
+                                .color(MUTED)
+                                .size(11.0),
+                        );
+                    });
             });
     }
 }
@@ -469,9 +477,6 @@ fn format_last_log(cfg: &Config) -> String {
     }
     if let Some(r) = &cfg.log.last_result {
         lines.push(r.clone());
-    }
-    if let Some(r) = &cfg.log.last_update_result {
-        lines.push(format!("Update: {r}"));
     }
     if lines.is_empty() {
         "No previous runs logged.".into()
@@ -511,67 +516,6 @@ fn worker_loop(config_path: PathBuf, jobs: Receiver<WorkerJob>, events: Sender<W
                 })();
                 let _ = events.send(WorkerEvent::CleanDone(result));
             }
-            WorkerJob::CheckUpdate => {
-                let _ = events.send(WorkerEvent::Status("Checking for updates…".into()));
-                let _ = events.send(WorkerEvent::Progress(0.4));
-                let result = (|| {
-                    let cfg = Config::load_or_create(&config_path).map_err(|e| e.to_string())?;
-                    let check =
-                        updater::check_for_update(&cfg.settings.update_repo).map_err(|e| e.to_string())?;
-                    if check.update_available {
-                        Ok(format!(
-                            "Update available: {} → {} ({})",
-                            check.current,
-                            check.latest,
-                            check.asset_name.unwrap_or_else(|| "asset".into())
-                        ))
-                    } else {
-                        Ok(format!(
-                            "No new version (current {}, latest {}).",
-                            check.current, check.latest
-                        ))
-                    }
-                })();
-                let _ = events.send(WorkerEvent::UpdateDone(result));
-            }
-            WorkerJob::SelfUpdate => {
-                let _ = events.send(WorkerEvent::Status("Self-update…".into()));
-                let _ = events.send(WorkerEvent::Progress(0.2));
-                let result = (|| {
-                    let mut cfg =
-                        Config::load_or_create(&config_path).map_err(|e| e.to_string())?;
-                    cfg.log.last_update_check = Some(now_stamp());
-                    let check = updater::check_for_update(&cfg.settings.update_repo)
-                        .map_err(|e| e.to_string())?;
-                    if !check.update_available {
-                        let msg = format!(
-                            "No new version (current {}, latest {}).",
-                            check.current, check.latest
-                        );
-                        cfg.log.last_update_result = Some(msg.clone());
-                        let _ = cfg.save(&config_path);
-                        return Ok(msg);
-                    }
-                    let _ = events.send(WorkerEvent::Status(format!(
-                        "Downloading {}…",
-                        check.latest
-                    )));
-                    let _ = events.send(WorkerEvent::Progress(0.55));
-                    let applied = updater::self_update(
-                        &cfg.settings.update_repo,
-                        cfg.settings.work_dir.as_deref(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let msg = format!(
-                        "Updated {} → {}. Restart the app to use the new build.",
-                        applied.current, applied.latest
-                    );
-                    cfg.log.last_update_result = Some(msg.clone());
-                    cfg.save(&config_path).map_err(|e| e.to_string())?;
-                    Ok(msg)
-                })();
-                let _ = events.send(WorkerEvent::UpdateDone(result));
-            }
             WorkerJob::ToggleTask { enable } => {
                 let _ = events.send(WorkerEvent::Status(if enable {
                     "Creating scheduled task…".into()
@@ -580,9 +524,12 @@ fn worker_loop(config_path: PathBuf, jobs: Receiver<WorkerJob>, events: Sender<W
                 }));
                 let _ = events.send(WorkerEvent::Progress(0.5));
                 let result = if enable {
-                    schedule::create_daily_task()
-                        .map(|_| true)
-                        .map_err(|e| e.to_string())
+                    (|| {
+                        let cfg = Config::load_or_create(&config_path).map_err(|e| e.to_string())?;
+                        schedule::create_daily_task(cfg.settings.schedule_hour)
+                            .map_err(|e| e.to_string())?;
+                        Ok(true)
+                    })()
                 } else {
                     schedule::remove_daily_task()
                         .map(|_| false)
@@ -595,18 +542,28 @@ fn worker_loop(config_path: PathBuf, jobs: Receiver<WorkerJob>, events: Sender<W
 }
 
 pub fn run_gui(config_path: PathBuf) -> eframe::Result<()> {
+    let ico_img = image::load_from_memory(include_bytes!("../skyrim_save_folder_janitor.ico"))
+        .expect("embedded .ico should decode");
+    let ico_rgba = ico_img.to_rgba8();
+    let (ico_w, ico_h) = (ico_rgba.width(), ico_rgba.height());
+    let icon = Arc::new(egui::viewport::IconData {
+        rgba: ico_rgba.into_vec(),
+        width: ico_w,
+        height: ico_h,
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("ESS/SKSE Cleaner")
+            .with_title("Skyrim Save Folder Janitor")
             .with_inner_size([520.0, 620.0])
             .with_min_inner_size([440.0, 520.0])
-            .with_resizable(true),
+            .with_resizable(true)
+            .with_icon(icon),
         centered: true,
         ..Default::default()
     };
 
     eframe::run_native(
-        "ESS/SKSE Cleaner",
+        "Skyrim Save Folder Janitor",
         options,
         Box::new(move |_cc| Ok(Box::new(CleanerApp::new(config_path)))),
     )
